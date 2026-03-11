@@ -44,3 +44,12 @@ app-example
 
 # Backend virtual environment
 backend/venv/
+
+# Training data and model artifacts
+backend/training/asl_alphabet_train/
+backend/training/kaggle_landmarks.npz
+backend/__pycache__/
+*.pt
+
+# Claude
+.claude/

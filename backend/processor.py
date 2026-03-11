@@ -1,14 +1,14 @@
 """
 Sign Language Processor
-Uses MediaPipe Hands (Tasks API) for landmark detection and a gesture classifier
-to translate hand poses into ASL letters/words.
+Uses MediaPipe Hands (Tasks API) for landmark detection and a trained
+1DCNN+Transformer word classifier to translate hand signs into ASL words.
 """
 
 import base64
 import logging
 import os
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 
 import cv2
 import numpy as np
@@ -17,170 +17,24 @@ from mediapipe.tasks.python.vision import HandLandmarker, HandLandmarkerOptions
 from mediapipe.tasks.python.vision.core.image import Image as MpImage
 
 from models import HandLandmark, ProcessedSignResult, SignLanguage
+from word_classifier import WordClassifier
 
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "hand_landmarker.task")
+WORD_MODEL_PATH = os.path.join(os.path.dirname(__file__), "asl_word_model.pt")
 
 logger = logging.getLogger(__name__)
 
-# ============================================
-# ASL Gesture Classifier
-# ============================================
-
-# Each gesture is defined by constraints on finger states.
-# A finger is "extended" when its tip is above (lower y) its PIP joint.
-# Thumb extension is checked via x-distance from the palm.
-
-# MediaPipe hand landmark indices
-WRIST = 0
-THUMB_CMC, THUMB_MCP, THUMB_IP, THUMB_TIP = 1, 2, 3, 4
-INDEX_MCP, INDEX_PIP, INDEX_DIP, INDEX_TIP = 5, 6, 7, 8
-MIDDLE_MCP, MIDDLE_PIP, MIDDLE_DIP, MIDDLE_TIP = 9, 10, 11, 12
-RING_MCP, RING_PIP, RING_DIP, RING_TIP = 13, 14, 15, 16
-PINKY_MCP, PINKY_PIP, PINKY_DIP, PINKY_TIP = 17, 18, 19, 20
-
-FINGER_TIPS = [THUMB_TIP, INDEX_TIP, MIDDLE_TIP, RING_TIP, PINKY_TIP]
-FINGER_PIPS = [THUMB_IP, INDEX_PIP, MIDDLE_PIP, RING_PIP, PINKY_PIP]
-
-
-def _finger_states(landmarks: list) -> List[bool]:
-    """Return a list of 5 booleans indicating whether each finger is extended.
-
-    Order: [thumb, index, middle, ring, pinky].
-    """
-    states: List[bool] = []
-
-    # Thumb: compare tip x vs IP x relative to handedness.
-    # Use simple heuristic: thumb tip is further from palm center than IP.
-    thumb_tip = landmarks[THUMB_TIP]
-    thumb_ip = landmarks[THUMB_IP]
-    thumb_mcp = landmarks[THUMB_MCP]
-    # Thumb is extended if tip is further from wrist (in x) than IP joint.
-    states.append(
-        abs(thumb_tip.x - landmarks[WRIST].x)
-        > abs(thumb_ip.x - landmarks[WRIST].x)
-    )
-
-    # Other fingers: tip y < pip y means extended (lower y = higher on screen).
-    for tip_idx, pip_idx in [
-        (INDEX_TIP, INDEX_PIP),
-        (MIDDLE_TIP, MIDDLE_PIP),
-        (RING_TIP, RING_PIP),
-        (PINKY_TIP, PINKY_PIP),
-    ]:
-        states.append(landmarks[tip_idx].y < landmarks[pip_idx].y)
-
-    return states
-
-
-def _distance(a, b) -> float:
-    return ((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2) ** 0.5
-
-
-def classify_asl_gesture(landmarks: list) -> Tuple[str, float]:
-    """Classify hand landmarks into an ASL gesture.
-
-    Returns (gesture_name, confidence).
-    This is a rule-based classifier covering common ASL letters and phrases.
-    """
-    fingers = _finger_states(landmarks)
-    thumb, index, middle, ring, pinky = fingers
-    extended_count = sum(fingers)
-
-    # ----- Open hand (all fingers extended) -----
-    if extended_count == 5:
-        return ("open_hand", 0.85)
-
-    # ----- Fist / 'S' (no fingers extended) -----
-    if extended_count == 0:
-        return ("S", 0.80)
-
-    # ----- Index only → 'D' or pointing -----
-    if index and not middle and not ring and not pinky:
-        if thumb:
-            return ("L", 0.80)
-        return ("D", 0.80)
-
-    # ----- Index + Middle → 'V' / Peace -----
-    if index and middle and not ring and not pinky:
-        # Check if fingers are spread apart
-        tip_dist = _distance(landmarks[INDEX_TIP], landmarks[MIDDLE_TIP])
-        if tip_dist > 0.05:
-            return ("V", 0.85)
-        else:
-            return ("U", 0.75)
-
-    # ----- Index + Middle + Ring → 'W' -----
-    if index and middle and ring and not pinky:
-        return ("W", 0.80)
-
-    # ----- Thumb + Pinky (hang loose / 'Y') -----
-    if thumb and pinky and not index and not middle and not ring:
-        return ("Y", 0.85)
-
-    # ----- Thumb + Index touching → 'O' / OK -----
-    if not index and not middle and not ring and not pinky and thumb:
-        thumb_index_dist = _distance(
-            landmarks[THUMB_TIP], landmarks[INDEX_TIP]
-        )
-        if thumb_index_dist < 0.05:
-            return ("O", 0.75)
-        return ("A", 0.70)
-
-    # ----- Index + Pinky (rock / 'I love you' without thumb) -----
-    if index and not middle and not ring and pinky:
-        if thumb:
-            return ("I_LOVE_YOU", 0.85)
-        return ("rock", 0.70)
-
-    # ----- Pinky only → 'I' -----
-    if pinky and not index and not middle and not ring:
-        return ("I", 0.75)
-
-    # ----- Thumb only → thumbs up / 'A' variant -----
-    if thumb and extended_count == 1:
-        # Check if thumb is pointing up
-        if landmarks[THUMB_TIP].y < landmarks[THUMB_MCP].y:
-            return ("thumbs_up", 0.80)
-        return ("A", 0.65)
-
-    # ----- Fallback -----
-    return ("unknown", 0.30)
-
-
-# Map gesture names to readable text
-GESTURE_TEXT_MAP: Dict[str, str] = {
-    "open_hand": "Hello",
-    "S": "S",
-    "A": "A",
-    "D": "D",
-    "L": "L",
-    "V": "V / Peace",
-    "U": "U",
-    "W": "W",
-    "Y": "Y",
-    "O": "O",
-    "I": "I",
-    "I_LOVE_YOU": "I Love You",
-    "thumbs_up": "Thumbs Up",
-    "rock": "Rock On",
-    "unknown": "...",
-}
-
-
-# ============================================
-# Sign Language Processor
-# ============================================
-
 
 class SignLanguageProcessor:
-    """Processes camera frames to detect hand landmarks and classify ASL gestures."""
+    """Processes camera frames to detect hand landmarks and classify ASL words."""
 
     def __init__(self):
         self.detector: Optional[HandLandmarker] = None
+        self.word_classifier: Optional[WordClassifier] = None
         self._initialized = False
 
     def initialize(self) -> None:
-        """Initialize the MediaPipe HandLandmarker (Tasks API)."""
+        """Initialize the MediaPipe HandLandmarker and word classifier."""
         if self._initialized:
             return
 
@@ -199,6 +53,16 @@ class SignLanguageProcessor:
             min_tracking_confidence=0.5,
         )
         self.detector = HandLandmarker.create_from_options(options)
+
+        # Load word-level classifier if available
+        if os.path.exists(WORD_MODEL_PATH):
+            self.word_classifier = WordClassifier(WORD_MODEL_PATH)
+            self.word_classifier.load()
+            logger.info("Word-level ASL classifier loaded")
+        else:
+            self.word_classifier = None
+            logger.info("Word-level model not found at %s", WORD_MODEL_PATH)
+
         self._initialized = True
         logger.info("SignLanguageProcessor initialized with MediaPipe Tasks API")
 
@@ -245,6 +109,7 @@ class SignLanguageProcessor:
         results = self.detector.detect(mp_image)
 
         if not results.hand_landmarks:
+            logger.debug("No hands detected in frame")
             return self._empty_result(start_time)
 
         # Convert MediaPipe landmarks to our model
@@ -263,26 +128,47 @@ class SignLanguageProcessor:
             ]
             all_hand_landmarks.append(lm_list)
 
-            # Get handedness label
             if results.handedness and idx < len(results.handedness):
                 label = results.handedness[idx][0].category_name
                 handedness_list.append(label)
             else:
                 handedness_list.append("Unknown")
 
-        # Classify gesture using the first detected hand
+        # Classify using word-level model (both hands, temporal)
         primary_landmarks = all_hand_landmarks[0]
-        gesture, confidence = classify_asl_gesture(primary_landmarks)
-        text = GESTURE_TEXT_MAP.get(gesture, gesture)
+        secondary_landmarks = all_hand_landmarks[1] if len(all_hand_landmarks) > 1 else None
 
-        processing_time = (time.time() - start_time) * 1000  # ms
+        if self.word_classifier:
+            buf = self.word_classifier.buffers[client_id]
+            logger.info(
+                "Hands: %d | Buffer: %d/%d | Cooldown: %d",
+                len(all_hand_landmarks), len(buf.frames) + 1, buf.max_frames, buf.cooldown_frames
+            )
+            word_result = self.word_classifier.process_frame(
+                primary_landmarks, client_id, secondary_landmarks
+            )
+            if word_result:
+                word, word_confidence = word_result
+                processing_time = (time.time() - start_time) * 1000
+                return ProcessedSignResult(
+                    gesture=word,
+                    text=word,
+                    confidence=word_confidence,
+                    landmarks=all_hand_landmarks,
+                    is_final=True,
+                    processing_time_ms=round(processing_time, 2),
+                    handedness=handedness_list,
+                    timestamp=int(time.time() * 1000),
+                )
 
+        # No word detected (buffer filling, no motion, or no model)
+        processing_time = (time.time() - start_time) * 1000
         return ProcessedSignResult(
-            gesture=gesture,
-            text=text,
-            confidence=confidence,
+            gesture="none",
+            text="",
+            confidence=0.0,
             landmarks=all_hand_landmarks,
-            is_final=confidence >= 0.7,
+            is_final=False,
             processing_time_ms=round(processing_time, 2),
             handedness=handedness_list,
             timestamp=int(time.time() * 1000),
