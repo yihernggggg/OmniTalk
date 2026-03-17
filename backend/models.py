@@ -465,3 +465,5 @@ class ProcessedSignResult(BaseModel):
     processing_time_ms: float = Field(..., description="Processing time in milliseconds")
     handedness: List[str] = Field(default_factory=list, description="Left/right hand information")
     timestamp: int = Field(..., description="Processing timestamp")
+    sentence: str = Field("", description="Accumulated sentence so far")
+    sentence_final: bool = Field(False, description="Whether a complete sentence was detected (pause boundary)")

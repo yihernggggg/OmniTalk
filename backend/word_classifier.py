@@ -1,163 +1,26 @@
 """
-Word-level ASL Classifier
+Word-level ASL Classifier (1st Place Kaggle GISLR Solution)
 
-Uses a 1DCNN + Transformer to classify sequences of hand landmarks into
-ASL words (250 signs from the Google ISLR Kaggle competition).
+Uses the 1st-place TFLite model from the Google Isolated Sign Language
+Recognition competition (by hoyso48, MIT license).
 
-Both hands are used: 42 landmarks × 3 coords = 126 features per frame.
-A sliding window of frames is buffered and classified when motion is detected.
+The model takes raw holistic landmarks (num_frames, 543, 3) and handles
+all preprocessing internally (landmark selection, normalization, velocity).
+Output: 250 class logits.
 """
 
+import json
 import logging
-import math
 import os
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
-import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_PATH = os.path.join(os.path.dirname(__file__), "asl_word_model.pt")
-
-# Sequence settings
-SEQ_LENGTH = 20  # Frames per sequence (~10 sec at 2 FPS)
-HAND_LANDMARKS = 21
-SINGLE_HAND_FEATURES = HAND_LANDMARKS * 3  # 63
-BOTH_HANDS_FEATURES = HAND_LANDMARKS * 2 * 3  # 126
-
-
-def normalize_hand(landmarks) -> np.ndarray:
-    """Extract wrist-relative, scale-invariant features from 21 landmarks.
-
-    Each landmark must have .x, .y, .z attributes.
-    Returns a 1D array of 63 floats.
-    """
-    coords = np.array([[lm.x, lm.y, lm.z] for lm in landmarks], dtype=np.float32)
-    wrist = coords[0].copy()
-    coords -= wrist
-    max_dist = np.max(np.linalg.norm(coords, axis=1))
-    if max_dist > 0:
-        coords /= max_dist
-    return coords.flatten()
-
-
-# Keep old name for backward compatibility with WLASL scripts
-normalize_landmarks = normalize_hand
-
-
-def normalize_both_hands(primary_landmarks, secondary_landmarks=None) -> np.ndarray:
-    """Normalize landmarks for both hands into a single feature vector.
-
-    Args:
-        primary_landmarks: 21 landmarks from the first detected hand
-        secondary_landmarks: 21 landmarks from the second hand (or None)
-
-    Returns a 1D array of 126 floats (63 per hand).
-    """
-    primary = normalize_hand(primary_landmarks)
-
-    if secondary_landmarks and len(secondary_landmarks) >= HAND_LANDMARKS:
-        secondary = normalize_hand(secondary_landmarks)
-    else:
-        secondary = np.zeros(SINGLE_HAND_FEATURES, dtype=np.float32)
-
-    return np.concatenate([primary, secondary])
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Model Architecture: 1D CNN + Transformer (Kaggle ISLR style)
-# ──────────────────────────────────────────────────────────────────────
-
-class SignModel(nn.Module):
-    """1DCNN + Transformer encoder for sequence-based ASL word recognition.
-
-    Architecture (proven by Kaggle ISLR top solutions):
-      1. Linear projection of per-frame features
-      2. 1D Conv layers for local temporal patterns
-      3. Positional encoding
-      4. Transformer encoder for global temporal reasoning
-      5. Global average pooling + classifier head
-    """
-
-    def __init__(self, input_size: int = BOTH_HANDS_FEATURES, d_model: int = 128,
-                 nhead: int = 4, num_encoder_layers: int = 3, dim_feedforward: int = 256,
-                 num_classes: int = 250, dropout: float = 0.3, max_seq_len: int = SEQ_LENGTH):
-        super().__init__()
-        self.d_model = d_model
-
-        # Project input features to d_model dimensions
-        self.input_proj = nn.Sequential(
-            nn.Linear(input_size, d_model),
-            nn.LayerNorm(d_model),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
-
-        # 1D Conv for local temporal patterns (captures short movements)
-        self.conv_block = nn.Sequential(
-            nn.Conv1d(d_model, d_model, kernel_size=3, padding=1),
-            nn.BatchNorm1d(d_model),
-            nn.ReLU(),
-            nn.Conv1d(d_model, d_model, kernel_size=3, padding=1),
-            nn.BatchNorm1d(d_model),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-        )
-
-        # Positional encoding
-        self.pos_encoding = nn.Parameter(torch.randn(1, max_seq_len, d_model) * 0.02)
-
-        # Transformer encoder
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=d_model,
-            nhead=nhead,
-            dim_feedforward=dim_feedforward,
-            dropout=dropout,
-            batch_first=True,
-            activation="gelu",
-        )
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_encoder_layers)
-
-        # Classifier head
-        self.classifier = nn.Sequential(
-            nn.LayerNorm(d_model),
-            nn.Linear(d_model, dim_feedforward),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(dim_feedforward, num_classes),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x shape: (batch, seq_len, input_size)
-        batch_size, seq_len, _ = x.shape
-
-        # Project to d_model
-        x = self.input_proj(x)  # (batch, seq_len, d_model)
-
-        # 1D Conv (needs channels-first)
-        x = x.transpose(1, 2)  # (batch, d_model, seq_len)
-        x = self.conv_block(x) + x  # Residual connection
-        x = x.transpose(1, 2)  # (batch, seq_len, d_model)
-
-        # Add positional encoding
-        x = x + self.pos_encoding[:, :seq_len, :]
-
-        # Transformer encoder
-        x = self.transformer(x)  # (batch, seq_len, d_model)
-
-        # Global average pooling over time
-        x = x.mean(dim=1)  # (batch, d_model)
-
-        # Classify
-        x = self.classifier(x)  # (batch, num_classes)
-        return x
-
-
-# Keep old name for backward compatibility
-SignLSTM = SignModel
+TFLITE_MODEL_PATH = os.path.join(os.path.dirname(__file__), "model.tflite")
+LABEL_MAP_PATH = os.path.join(os.path.dirname(__file__), "sign_to_prediction_index_map.json")
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -165,124 +28,180 @@ SignLSTM = SignModel
 # ──────────────────────────────────────────────────────────────────────
 
 class FrameBuffer:
-    """Per-client sliding window buffer for landmark sequences."""
+    """Per-client buffer collecting holistic landmark frames."""
 
-    def __init__(self, max_frames: int = SEQ_LENGTH):
+    def __init__(self, max_frames: int = 64):
         self.max_frames = max_frames
-        self.frames: List[np.ndarray] = []
+        self.frames: List[np.ndarray] = []  # Each frame is (543, 3)
         self.last_prediction: Optional[str] = None
         self.prediction_count: int = 0
         self.cooldown_frames: int = 0
 
-    def add_frame(self, features: np.ndarray) -> None:
-        self.frames.append(features)
+    def add_frame(self, frame: np.ndarray) -> None:
+        """Add a (543, 3) landmark frame."""
+        self.frames.append(frame)
         if len(self.frames) > self.max_frames:
             self.frames.pop(0)
         if self.cooldown_frames > 0:
             self.cooldown_frames -= 1
 
-    def is_ready(self) -> bool:
-        return len(self.frames) >= self.max_frames and self.cooldown_frames == 0
+    def is_ready(self, min_frames: int = 10) -> bool:
+        return len(self.frames) >= min_frames and self.cooldown_frames == 0
 
     def get_sequence(self) -> np.ndarray:
-        return np.array(self.frames[-self.max_frames:], dtype=np.float32)
+        """Return (T, 543, 3) array."""
+        return np.array(self.frames, dtype=np.float32)
 
     def set_cooldown(self, frames: int = 10) -> None:
         self.cooldown_frames = frames
 
-    def has_motion(self, threshold: float = 0.015) -> bool:
-        """Check if there's meaningful hand motion in the buffer."""
+    def has_motion(self, threshold: float = 0.005) -> bool:
+        """Check for hand motion using the hand landmark slots."""
         if len(self.frames) < 5:
             return False
-        recent = np.array(self.frames[-5:])
-        variance = np.mean(np.var(recent, axis=0))
+        recent = np.array(self.frames[-5:])  # (5, 543, 3)
+        # Check hand landmarks (468-488 for left, 522-542 for right)
+        hands = np.concatenate([recent[:, 468:489, :], recent[:, 522:543, :]], axis=1)
+        valid = ~np.isnan(hands)
+        if not np.any(valid):
+            return False
+        hands_clean = np.where(valid, hands, 0.0)
+        variance = np.mean(np.var(hands_clean, axis=0))
         return variance > threshold
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Word Classifier (inference wrapper)
+# Word Classifier (TFLite inference)
 # ──────────────────────────────────────────────────────────────────────
 
 class WordClassifier:
-    """Wraps the trained model for word-level ASL recognition."""
+    """Wraps the 1st-place TFLite model for word-level ASL recognition.
 
-    def __init__(self, model_path: str = DEFAULT_MODEL_PATH):
+    The TFLite model accepts (num_frames, 543, 3) raw holistic landmarks
+    and outputs (250,) logits. All preprocessing is baked into the model.
+    """
+
+    def __init__(self, model_path: str = TFLITE_MODEL_PATH):
         self.model_path = model_path
-        self.model: Optional[SignModel] = None
+        self.interpreter = None
         self.labels: List[str] = []
-        self.input_size: int = BOTH_HANDS_FEATURES
         self.buffers: Dict[str, FrameBuffer] = defaultdict(FrameBuffer)
-        self.device = torch.device("cpu")
 
     def load(self) -> None:
         if not os.path.exists(self.model_path):
             raise FileNotFoundError(
-                f"Word classifier model not found at {self.model_path}. "
-                "Run backend/training/train_kaggle.py first."
+                f"TFLite model not found at {self.model_path}. "
+                "Download from https://huggingface.co/sign/kaggle-asl-signs-1st-place"
+            )
+        if not os.path.exists(LABEL_MAP_PATH):
+            raise FileNotFoundError(
+                f"Label map not found at {LABEL_MAP_PATH}. "
+                "Download sign_to_prediction_index_map.json from HuggingFace."
             )
 
-        checkpoint = torch.load(self.model_path, map_location=self.device, weights_only=False)
-        self.labels = checkpoint["labels"]
-        self.input_size = checkpoint.get("input_size", BOTH_HANDS_FEATURES)
+        # Load TFLite model
+        try:
+            import tensorflow as tf
+            self.interpreter = tf.lite.Interpreter(model_path=self.model_path)
+        except ImportError:
+            from tflite_runtime.interpreter import Interpreter
+            self.interpreter = Interpreter(model_path=self.model_path)
 
-        self.model = SignModel(
-            input_size=self.input_size,
-            d_model=checkpoint.get("d_model", 128),
-            nhead=checkpoint.get("nhead", 4),
-            num_encoder_layers=checkpoint.get("num_encoder_layers", 3),
-            num_classes=len(self.labels),
-            max_seq_len=checkpoint.get("max_seq_len", 64),
-        )
-        self.model.load_state_dict(checkpoint["model_state_dict"])
-        self.model.eval()
-        self.model.to(self.device)
+        self.interpreter.allocate_tensors()
+        self.input_details = self.interpreter.get_input_details()
+        self.output_details = self.interpreter.get_output_details()
 
-        logger.info(
-            "Word classifier loaded: %d classes, d_model=%d, input=%d",
-            len(self.labels),
-            checkpoint.get("d_model", 128),
-            self.input_size,
-        )
+        logger.info("TFLite input shape: %s", self.input_details[0]["shape"])
+        logger.info("TFLite output shape: %s", self.output_details[0]["shape"])
 
-    def process_frame(self, landmarks, client_id: str = "default",
-                      secondary_landmarks=None) -> Optional[Tuple[str, float]]:
-        """Add a frame to the client's buffer and attempt classification.
+        # Load label map (sign_name -> index)
+        with open(LABEL_MAP_PATH, "r") as f:
+            sign_map = json.load(f)
+        self.labels = [""] * len(sign_map)
+        for sign, idx in sign_map.items():
+            self.labels[idx] = sign
 
-        Args:
-            landmarks: Primary hand landmarks (21 landmarks with .x, .y, .z)
-            client_id: Client identifier for buffer management
-            secondary_landmarks: Second hand landmarks if detected (or None)
+        logger.info("Word classifier loaded: %d classes (1st place GISLR)", len(self.labels))
+
+    def assemble_holistic_frame(
+        self,
+        face_landmarks=None,
+        left_hand_landmarks=None,
+        right_hand_landmarks=None,
+        pose_landmarks=None,
+    ) -> np.ndarray:
+        """Assemble landmarks from separate detectors into a (543, 3) array.
+
+        Holistic layout:
+          0-467:   face mesh (468)
+          468-488: left hand (21)
+          489-521: pose (33)
+          522-542: right hand (21)
+        """
+        frame = np.full((543, 3), np.nan, dtype=np.float32)
+
+        if face_landmarks:
+            for i, lm in enumerate(face_landmarks[:468]):
+                frame[i] = [lm.x, lm.y, lm.z]
+
+        if left_hand_landmarks:
+            for i, lm in enumerate(left_hand_landmarks[:21]):
+                frame[468 + i] = [lm.x, lm.y, lm.z]
+
+        if pose_landmarks:
+            for i, lm in enumerate(pose_landmarks[:33]):
+                frame[489 + i] = [lm.x, lm.y, lm.z]
+
+        if right_hand_landmarks:
+            for i, lm in enumerate(right_hand_landmarks[:21]):
+                frame[522 + i] = [lm.x, lm.y, lm.z]
+
+        return frame
+
+    def process_frame(
+        self,
+        face_landmarks=None,
+        left_hand_landmarks=None,
+        right_hand_landmarks=None,
+        pose_landmarks=None,
+        client_id: str = "default",
+    ) -> Optional[Tuple[str, float]]:
+        """Add a frame and attempt classification.
 
         Returns (word, confidence) if a word is detected, None otherwise.
         """
-        if self.model is None:
+        if self.interpreter is None:
             self.load()
 
-        # Use both hands if available, otherwise pad second hand with zeros
-        if self.input_size == BOTH_HANDS_FEATURES:
-            features = normalize_both_hands(landmarks, secondary_landmarks)
-        else:
-            features = normalize_hand(landmarks)
+        # Assemble into holistic format (543, 3)
+        frame = self.assemble_holistic_frame(
+            face_landmarks, left_hand_landmarks, right_hand_landmarks, pose_landmarks
+        )
 
         buf = self.buffers[client_id]
-        buf.add_frame(features)
+        buf.add_frame(frame)
 
-        if not buf.is_ready():
+        if not buf.is_ready(min_frames=10):
             return None
 
         if not buf.has_motion():
-            logger.info("No motion detected, skipping classification")
+            logger.debug("No hand motion, skipping")
             return None
 
-        # Run inference
-        seq = buf.get_sequence()
-        tensor = torch.tensor(seq, dtype=torch.float32).unsqueeze(0).to(self.device)
+        # Get sequence and run inference
+        seq = buf.get_sequence()  # (T, 543, 3)
 
-        with torch.no_grad():
-            logits = self.model(tensor)
-            probs = torch.softmax(logits, dim=1)[0]
-            best_idx = int(torch.argmax(probs))
-            confidence = float(probs[best_idx])
+        self.interpreter.resize_tensor_input(
+            self.input_details[0]["index"], seq.shape
+        )
+        self.interpreter.allocate_tensors()
+        self.interpreter.set_tensor(self.input_details[0]["index"], seq)
+        self.interpreter.invoke()
+
+        output = self.interpreter.get_tensor(self.output_details[0]["index"])  # (250,)
+        probs = _softmax(output)
+        best_idx = int(np.argmax(probs))
+        confidence = float(probs[best_idx])
 
         word = self.labels[best_idx]
         logger.info("Prediction: '%s' (confidence: %.3f)", word, confidence)
@@ -298,7 +217,7 @@ class WordClassifier:
             buf.prediction_count = 1
 
         if buf.prediction_count >= 2:
-            buf.set_cooldown(4)  # ~2 sec cooldown between detections
+            buf.set_cooldown(6)
             buf.prediction_count = 0
             buf.last_prediction = None
             return (word, confidence)
@@ -307,3 +226,8 @@ class WordClassifier:
 
     def reset_client(self, client_id: str) -> None:
         self.buffers.pop(client_id, None)
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - np.max(x))
+    return e / e.sum()

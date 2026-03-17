@@ -18,7 +18,7 @@ import { SIGN_VIDEO_WS_URL } from '@/constants/api';
 type DetectedSign = { id: string; text: string; gesture: string; confidence: number; timestamp: number };
 
 // Frame capture settings
-const FRAME_INTERVAL_MS = 500; // Send a frame every 500ms (2 FPS) to avoid overwhelming the backend
+const FRAME_INTERVAL_MS = 150; // Send a frame every 150ms (~7 FPS) for better temporal resolution
 const FRAME_QUALITY = 0.4; // JPEG quality (lower = smaller payload = faster)
 
 // ─── Font size helper ────────────────────────────────────────────────────────
@@ -91,6 +91,7 @@ export default function SignLanguageScreen() {
   const [facing, setFacing] = useState<CameraType>('front');
   const [isDetecting, setIsDetecting] = useState(false);
   const [detectedSigns, setDetectedSigns] = useState<DetectedSign[]>([]);
+  const [partialSentence, setPartialSentence] = useState('');
   const [connectionStatus, setConnectionStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const cameraRef = useRef<CameraView>(null);
 
@@ -121,18 +122,25 @@ export default function SignLanguageScreen() {
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
-        console.log('Sign WS received:', msg.type, msg.gesture, msg.confidence);
-        if (msg.type === 'gesture' && msg.gesture && msg.gesture !== 'none') {
-          const newSign: DetectedSign = {
-            id: `sign-${signIdRef.current++}`,
-            text: msg.text || msg.gesture,
-            gesture: msg.gesture,
-            confidence: msg.confidence ?? 0,
-            timestamp: Date.now(),
-          };
-          // Only add if confidence is above threshold and text is meaningful
-          if (newSign.confidence >= 0.5 && newSign.text && newSign.text !== '...') {
+        console.log('Sign WS received:', msg.type, msg.gesture, msg.confidence, msg.sentence);
+
+        if (msg.type === 'gesture') {
+          // Update partial sentence indicator
+          if (msg.sentence) {
+            setPartialSentence(msg.sentence);
+          }
+
+          // Sentence finalized (pause detected) — add to transcript
+          if (msg.sentenceFinal && msg.sentence) {
+            const newSign: DetectedSign = {
+              id: `sign-${signIdRef.current++}`,
+              text: msg.sentence,
+              gesture: 'sentence',
+              confidence: msg.confidence ?? 0,
+              timestamp: Date.now(),
+            };
             setDetectedSigns((prev: DetectedSign[]) => [...prev.slice(-49), newSign]);
+            setPartialSentence('');
           }
         }
       } catch {
@@ -245,6 +253,7 @@ export default function SignLanguageScreen() {
   const clearText = useCallback(() => {
     tts.stop();
     setDetectedSigns([]);
+    setPartialSentence('');
   }, [tts]);
 
   // Auto-read new detections when TTS is enabled
@@ -367,7 +376,7 @@ export default function SignLanguageScreen() {
           <View style={styles.transcriptHeader}>
             <ThemedText style={styles.transcriptTitle}>Detected Text</ThemedText>
             <ThemedText style={styles.transcriptCount}>
-              {detectedSigns.length} {detectedSigns.length === 1 ? 'phrase' : 'phrases'}
+              {detectedSigns.length} {detectedSigns.length === 1 ? 'sentence' : 'sentences'}
             </ThemedText>
           </View>
 
@@ -376,7 +385,7 @@ export default function SignLanguageScreen() {
             contentContainerStyle={styles.transcriptList}
             showsVerticalScrollIndicator={false}
           >
-            {detectedSigns.length === 0 ? (
+            {detectedSigns.length === 0 && !partialSentence ? (
               <View style={styles.emptyState}>
                 <ThemedText style={styles.emptyIcon}>{'\uD83E\uDD1F'}</ThemedText>
                 <ThemedText style={styles.emptyText}>
@@ -384,15 +393,34 @@ export default function SignLanguageScreen() {
                 </ThemedText>
               </View>
             ) : (
-              detectedSigns.map((item, index) => (
-                <DetectedItem
-                  key={item.id}
-                  item={item}
-                  isLatest={index === detectedSigns.length - 1}
-                  highContrast={settings.highContrast}
-                  fontSize={accessibleFontSize}
-                />
-              ))
+              <>
+                {detectedSigns.map((item, index) => (
+                  <DetectedItem
+                    key={item.id}
+                    item={item}
+                    isLatest={index === detectedSigns.length - 1 && !partialSentence}
+                    highContrast={settings.highContrast}
+                    fontSize={accessibleFontSize}
+                  />
+                ))}
+                {partialSentence ? (
+                  <View style={[styles.detectedItem, styles.partialSentence, settings.highContrast && styles.detectedItemHighContrast]}>
+                    <View style={styles.partialDot} />
+                    <View style={styles.detectedContent}>
+                      <ThemedText
+                        style={[
+                          styles.detectedText,
+                          styles.partialText,
+                          { fontSize: accessibleFontSize, lineHeight: accessibleFontSize * 1.47 },
+                          settings.highContrast && styles.highContrastText,
+                        ]}
+                      >
+                        {partialSentence}...
+                      </ThemedText>
+                    </View>
+                  </View>
+                ) : null}
+              </>
             )}
           </ScrollView>
 
@@ -683,6 +711,22 @@ const styles = StyleSheet.create({
   detectedItemHighContrast: {
     backgroundColor: '#1A1A1A',
     borderColor: '#333333',
+  },
+  partialSentence: {
+    borderColor: '#93C5FD',
+    backgroundColor: '#EFF6FF',
+    borderStyle: 'dashed',
+  },
+  partialDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#3B82F6',
+    marginTop: 6,
+  },
+  partialText: {
+    fontStyle: 'italic',
+    color: '#3B82F6',
   },
   highContrastText: {
     color: '#FFFFFF',

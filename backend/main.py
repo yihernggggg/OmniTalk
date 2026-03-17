@@ -60,14 +60,8 @@ try:
 except Exception:
     SignLanguageProcessor = None  # type: ignore[assignment]
 
-try:
-    from clientManager import SignLanguageClientManager  # type: ignore
-except Exception:
-    SignLanguageClientManager = None  # type: ignore[assignment]
-
 app = FastAPI(title="OmniTalk API", version="1.0.0")
 processor = SignLanguageProcessor() if SignLanguageProcessor else None
-sign_client_manager = SignLanguageClientManager() if SignLanguageClientManager else None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -427,7 +421,6 @@ async def health_check():
             "active_rooms": len(manager.active_connections),
             "total_connections": sum(len(conns) for conns in manager.active_connections.values()),
             "sign_processor_available": processor is not None,
-            "sign_client_manager_available": sign_client_manager is not None,
         },
     )
 
@@ -570,6 +563,8 @@ async def sign_video_websocket(websocket: WebSocket):
                                 "text": result.text,
                                 "isFinal": result.is_final,
                                 "processingTime": result.processing_time_ms,
+                                "sentence": result.sentence,
+                                "sentenceFinal": result.sentence_final,
                             }
                         )
             except json.JSONDecodeError:

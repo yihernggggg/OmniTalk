@@ -64,8 +64,8 @@ export class RealtimeSocketService {
   private ws: WebSocket | null = null;
   private isConnected = false;
   private reconnectAttempts = 0;
-  private reconnectTimeout: NodeJS.Timeout | null = null;
-  private heartbeatInterval: NodeJS.Timeout | null = null;
+  private reconnectTimeout: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private messageQueue: WebSocketMessage[] = [];
 
   constructor(

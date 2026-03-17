@@ -45,11 +45,11 @@ app-example
 # Backend virtual environment
 backend/venv/
 
-# Training data and model artifacts
-backend/training/asl_alphabet_train/
-backend/training/kaggle_landmarks.npz
+# Backend
 backend/__pycache__/
 *.pt
+*.tflite
+*.task
 
 # Claude
 .claude/
